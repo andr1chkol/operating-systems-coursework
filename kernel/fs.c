@@ -451,9 +451,67 @@ bmap(struct inode *ip, uint bn)
         log_write(bp);
       }
     }
+
     brelse(bp);
     return addr;
   }
+
+  bn -= NINDIRECT;
+
+  if (bn < NINDIRECT * NINDIRECT) {
+    uint group = bn / NINDIRECT;
+    uint index = bn % NINDIRECT;
+
+    uint double_indirect_block = ip->addrs[NDIRECT + 1]; // create first table
+
+    if (double_indirect_block == 0) {
+      double_indirect_block = balloc(ip->dev);
+      if (double_indirect_block == 0) {
+        return 0;
+      }
+
+      ip->addrs[NDIRECT + 1] = double_indirect_block; //map first table to inode
+    }
+
+    struct buf *double_buffer = bread(ip->dev, double_indirect_block); //read all blocks from first table
+    uint *group_blocks = (uint *) double_buffer->data;
+
+    uint indirect_block = group_blocks[group]; //find second table in blocks
+
+    if (indirect_block == 0) {
+      indirect_block = balloc(ip->dev);
+
+      if (indirect_block == 0) {
+        brelse(double_buffer);
+        return 0;
+      }
+
+      group_blocks[group] = indirect_block; //map second table to first table
+      log_write(double_buffer);
+    }
+
+    brelse(double_buffer);
+
+    struct buf *indirect_buffer = bread(ip->dev, indirect_block); //read block from second table
+    uint* data_blocks = (uint *) indirect_buffer->data;
+
+    uint data_block = data_blocks[index]; //find data block in second table
+
+    if (data_block == 0) {
+      data_block = balloc(ip->dev);
+
+      if (data_block == 0) {
+        brelse(indirect_buffer);
+        return 0;
+      }
+
+      data_blocks[index] = data_block;
+      log_write(indirect_buffer);
+    }
+
+    brelse(indirect_buffer);
+    return data_block; // return data block
+    }
 
   panic("bmap: out of range");
 }
@@ -486,8 +544,43 @@ itrunc(struct inode *ip)
     ip->addrs[NDIRECT] = 0;
   }
 
+  if (ip->addrs[NDIRECT + 1]) {
+    struct buf *double_buffer = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    uint *group_blocks = (uint *) double_buffer->data;
+
+    for (i = 0; i < NINDIRECT; i++) {
+      uint indirect_block = group_blocks[i];
+
+      if (indirect_block == 0) {
+        continue;
+      }
+
+      struct buf *indirect_buffer = bread(ip->dev, indirect_block);
+      uint *data_blocks = (uint *) indirect_buffer->data;
+
+      for (j = 0; j < NINDIRECT; j++) {
+        uint data_block = data_blocks[j];
+        if (data_block == 0) {
+          continue;
+        }
+
+        bfree(ip->dev, data_block);
+      }
+
+      brelse(indirect_buffer);
+
+      bfree(ip->dev, indirect_block);
+    }
+
+    brelse(double_buffer);
+
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
+  }
+
   ip->size = 0;
   iupdate(ip);
+
 }
 
 // Copy stat information from inode.
