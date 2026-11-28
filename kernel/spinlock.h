@@ -1,3 +1,5 @@
+#include "types.h"
+
 // Mutual exclusion lock.
 struct spinlock {
   uint locked; // Is the lock held?
@@ -15,5 +17,8 @@ struct spinlock {
 // Reader-writer lock.
 struct rwspinlock {
   // Put your implementation here.
+  uint readers;
+  uint writer_active;
+  uint writers_waiting;
 };
 #endif

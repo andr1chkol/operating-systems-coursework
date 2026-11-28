@@ -130,30 +130,75 @@ static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  for (;;){
+    int writer_active = __atomic_load_n(&rwlk->writer_active, __ATOMIC_SEQ_CST);
+    int writers_waiting = __atomic_load_n(&rwlk->writers_waiting, __ATOMIC_SEQ_CST);
+
+    if (writers_waiting != 0 || writer_active != 0) {
+      continue;
+    }
+      __atomic_fetch_add(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
+
+    if (__atomic_load_n(&rwlk->writer_active, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&rwlk->writers_waiting, __ATOMIC_SEQ_CST) == 0) {
+      return;
+    }
+    else {
+      __atomic_fetch_sub(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
+      continue;
+    }
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_fetch_sub(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_fetch_add(&rwlk->writers_waiting, 1, __ATOMIC_SEQ_CST);
+
+  for (;;) {
+    int old = __atomic_exchange_n(&rwlk->writer_active, 1, __ATOMIC_SEQ_CST);
+    if (old == 1) {
+      continue;
+    }
+    if (old == 0) {
+      break;
+    }
+  }
+
+  __atomic_fetch_sub(&rwlk->writers_waiting, 1, __ATOMIC_SEQ_CST);
+
+  for (;;){
+    int readers = __atomic_load_n(&rwlk->readers, __ATOMIC_SEQ_CST);
+    if (readers != 0) {
+      continue;
+    }
+
+    return;
+    }
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_store_n(&rwlk->writer_active, 0, __ATOMIC_SEQ_CST);
 }
 
 void
 initrwlock(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  rwlk->readers = 0;
+  rwlk->writer_active = 0;
+  rwlk->writers_waiting = 0;
 }
 
 void
