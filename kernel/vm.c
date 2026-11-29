@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "fcntl.h"
+#include "sleeplock.h"
+#include "file.h"
 
 /*
  * the kernel's page table.
@@ -459,6 +462,87 @@ uint64
 vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
+
+  struct proc *process = myproc();
+  struct vma *region = 0;
+
+  if (process != 0 && pagetable == process->pagetable) { // find vma
+    for (int i = 0; i < 16; i++) {
+      struct vma *candidate = &process->vmas[i];
+
+      if (candidate->used &&
+          va >= candidate->start &&
+          va - candidate->start < PGROUNDUP(candidate->length)) {
+        region = candidate;
+        break;
+          }
+    }
+  }
+
+  if (region != 0) { // check permissions
+    if (read && (region->prot & PROT_READ) == 0)
+      return 0;
+
+    if (!read && (region->prot & PROT_WRITE) == 0)
+      return 0;
+
+    uint64 page_address = PGROUNDDOWN(va);
+
+    if (ismapped(process->pagetable, page_address)) { // if vma is mapped in page
+      return 0;
+    }
+
+    mem = (uint64)kalloc(); // allocate RAM for new page
+
+    if (mem == 0) {
+      return 0;
+    }
+
+    memset((void *)mem, 0, PGSIZE);
+
+    uint64 file_position = region->file_offset + (page_address - region->start); // find needed position of file
+
+    struct inode *file_inode = region->file->ip;
+
+    ilock(file_inode);
+
+    uint bytes_to_read = PGSIZE;
+
+    if (file_position >= file_inode->size) {
+      bytes_to_read = 0;
+    } else if (file_inode->size - file_position < PGSIZE) {
+      bytes_to_read = file_inode->size - file_position;
+    }
+
+    int bytes_read = 0;
+
+    if (bytes_to_read > 0) {
+      bytes_read = readi(file_inode, 0, mem, // read file in RAM
+                         file_position, bytes_to_read);
+    }
+
+    iunlock(file_inode);
+
+    if (bytes_read < 0 || (uint)bytes_read != bytes_to_read) {
+      kfree((void *)mem);
+      return 0;
+    }
+
+    int permissions = PTE_U;
+
+    if (region->prot & PROT_READ)
+      permissions |= PTE_R;
+
+    if (region->prot & PROT_WRITE)
+      permissions |= PTE_W | PTE_R;
+
+    if (mappages(pagetable, page_address, PGSIZE, mem, permissions) != 0) { // map RAM page with VM page
+      kfree((void *)mem);
+      return 0;
+             }
+
+    return mem;
+  }
 
   if (va >= psz)
     return 0;

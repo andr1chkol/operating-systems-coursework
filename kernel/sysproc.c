@@ -45,7 +45,18 @@ sys_sbrk(void)
 
   argint(0, &n);
   argint(1, &t);
-  addr = myproc()->sz;
+  struct proc *p = myproc();
+  addr = p->sz;
+
+  if (n > 0) {
+    uint64 new_size = addr + n;
+    if (new_size < addr)
+      return -1;
+    for (int i = 0; i < 16; i++) {
+      if (p->vmas[i].used && new_size > p->vmas[i].start)
+        return -1;
+    }
+  }
 
   if (t == SBRK_EAGER || n < 0) {
     if (growproc(n) < 0) {
@@ -59,7 +70,7 @@ sys_sbrk(void)
       return -1;
     if (addr + n > TRAPFRAME)
       return -1;
-    myproc()->sz += n;
+    p->sz += n;
   }
   return addr;
 }

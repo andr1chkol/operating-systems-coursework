@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -527,4 +528,250 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 address, length, offset;
+  int prot, flags;
+
+  struct file *mapped_file;
+
+  argaddr(0, &address);
+  argaddr(1, &length);
+  argint(2, &prot);
+  argint(3, &flags);
+  argaddr(5, &offset);
+
+  if (argfd(4, 0, &mapped_file) < 0) {
+    return -1;
+  }
+
+  if (address != 0 || length == 0 || offset != 0) {
+    return -1;
+  }
+
+  if (mapped_file->type != FD_INODE || !mapped_file->readable) {
+    return -1;
+  }
+
+  if (flags != MAP_SHARED && flags != MAP_PRIVATE) {
+    return -1;
+  }
+
+  if (prot == 0 || (prot & ~(PROT_READ | PROT_WRITE)) != 0) {
+    return -1;
+  }
+
+  if (flags == MAP_SHARED && (prot & PROT_WRITE) &&
+    !mapped_file->writable) {
+    return -1;
+  }
+
+  struct proc *process = myproc();
+
+  struct vma *region = 0;
+  for (int i = 0; i < 16; i++) {
+    if (process->vmas[i].used == 0) {
+      region = &process->vmas[i];
+      break;
+    }
+  }
+
+  if (region == 0) {
+    return -1;
+  }
+
+  if (length>TRAPFRAME) {
+    return -1;
+  }
+
+  uint64 mapping_length = PGROUNDUP(length);
+  uint64 upper_limit = TRAPFRAME;
+
+  for (int i = 0; i < 16; i++) {
+    if (process->vmas[i].used &&
+        process->vmas[i].start < upper_limit) {
+      upper_limit = process->vmas[i].start;
+    }
+  }
+
+  if (mapping_length > upper_limit)
+    return -1;
+
+  uint64 start = upper_limit - mapping_length;
+
+  if (start < PGROUNDUP(process->sz))
+    return -1;
+
+  region->start = start;
+  region->length = length;
+  region->prot = prot;
+  region->flags = flags;
+  region->file = filedup(mapped_file);
+  region->file_offset = offset;
+
+  region->used = 1;
+
+  return start;
+}
+
+int
+munmap_region(struct proc *process, uint64 address, uint64 length)
+{
+
+  if (length == 0 ||
+    address % PGSIZE != 0 ||
+    address >= TRAPFRAME ||
+    length > TRAPFRAME - address) {
+    return -1;
+    }
+
+  uint64 unmap_length = PGROUNDUP(length); // length of bytes to delete
+
+  struct vma *region = 0;
+
+  for (int i = 0; i < 16; i++) {
+    struct vma *candidate = &process->vmas[i];
+    if (candidate->used == 1 &&
+        address >= candidate->start &&
+        address - candidate->start < PGROUNDUP(candidate->length)) {
+      region = candidate;
+      break;
+    }
+
+  }
+
+  if (region == 0) {
+    return -1;
+  }
+
+  uint64 region_end = region->start + PGROUNDUP(region->length);
+
+  uint64 unmap_end = address + unmap_length;
+
+  if (unmap_end > region_end) {
+    return -1;
+  }
+
+  if (address != region->start && unmap_end != region_end ) {
+    return -1;
+  }
+
+  for (uint64 current = address;
+     current < unmap_end;
+     current += PGSIZE) {
+    pte_t *entry = walk(process->pagetable, current, 0);
+
+    if (entry == 0 || (*entry & PTE_V) == 0) {
+      continue;
+    }
+
+    uint64 physical_address = PTE2PA(*entry);
+
+    if (region->flags == MAP_SHARED &&
+    (region->prot & PROT_WRITE)) {
+
+      struct inode *file_inode = region->file->ip;
+
+      uint64 file_position =
+          region->file_offset + (current - region->start);
+
+      uint bytes_to_write = PGSIZE;
+
+      uint64 region_remaining =
+          region->length - (current - region->start);
+
+      if (region_remaining < bytes_to_write)
+        bytes_to_write = region_remaining;
+
+      ilock(file_inode);
+
+      if (file_position >= file_inode->size) {
+        bytes_to_write = 0;
+      } else if (file_inode->size - file_position < bytes_to_write) {
+        bytes_to_write = file_inode->size - file_position;
+      }
+
+      iunlock(file_inode);
+
+      uint written = 0;
+
+      while (written < bytes_to_write) {
+        uint chunk = bytes_to_write - written;
+
+        if (chunk > BSIZE)
+          chunk = BSIZE;
+
+        begin_op();
+        ilock(file_inode);
+
+        int result = writei(file_inode, 0,
+                            physical_address + written,
+                            file_position + written,
+                            chunk);
+
+        iunlock(file_inode);
+        end_op();
+
+        if (result < 0 || (uint)result != chunk)
+          return -1;
+
+        written += chunk;
+      }
+    }
+  }
+
+  uvmunmap(process->pagetable,
+         address,
+         unmap_length / PGSIZE,
+         1);
+
+  if (address == region->start && unmap_end == region_end) {
+    fileclose(region->file);
+    memset(region, 0, sizeof(*region));
+
+  } else if (address == region->start) {
+    region->start += unmap_length;
+    region->length -= unmap_length;
+    region->file_offset += unmap_length;
+
+  } else {
+    region->length = address - region->start;
+  }
+
+  return 0;
+}
+
+void
+munmap_all(struct proc *p)
+{
+  for (int i = 0; i < 16; i++) {
+    struct vma *region = &p->vmas[i];
+
+    if (!region->used)
+      continue;
+
+    if (munmap_region(p, region->start, region->length) < 0) {
+      uvmunmap(p->pagetable,
+               region->start,
+               PGROUNDUP(region->length) / PGSIZE,
+               1); // unmap region
+
+      fileclose(region->file); // close file
+      memset(region, 0, sizeof(*region)); // set vma to 0
+    }
+  }
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 address, length;
+
+  argaddr(0, &address);
+  argaddr(1, &length);
+
+  return munmap_region(myproc(), address, length);
 }

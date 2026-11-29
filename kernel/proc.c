@@ -124,6 +124,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  memset(p->vmas, 0, sizeof(p->vmas));
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -275,6 +276,35 @@ kfork(void)
   }
   np->sz = p->sz;
 
+  for (i = 0; i < 16; i++) {
+    if (!p->vmas[i].used)
+      continue;
+
+    np->vmas[i] = p->vmas[i];
+    np->vmas[i].file = filedup(p->vmas[i].file);
+
+    uint64 end = p->vmas[i].start + PGROUNDUP(p->vmas[i].length);
+
+    for (uint64 address = p->vmas[i].start; address < end; address += PGSIZE) {
+      pte_t *entry = walk(p->pagetable, address, 0);
+
+      if (entry == 0 || (*entry & PTE_V) == 0)
+        continue;
+
+      char *page_copy = kalloc();
+      if (page_copy == 0)
+        goto bad_vmas;
+
+      memmove(page_copy, (void *) PTE2PA(*entry), PGSIZE);
+
+      if (mappages(np->pagetable, address, PGSIZE, (uint64) page_copy, PTE_FLAGS(*entry)) != 0) {
+        kfree(page_copy);
+        goto bad_vmas;
+      }
+    }
+
+  }
+
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
@@ -302,6 +332,30 @@ kfork(void)
   release(&np->lock);
 
   return pid;
+
+  bad_vmas:
+  release(&np->lock);
+
+  for (int j = 0; j < 16; j++) {
+    struct vma *region = &np->vmas[j];
+
+    if (!region->used)
+      continue;
+
+    uvmunmap(np->pagetable,
+             region->start,
+             PGROUNDUP(region->length) / PGSIZE,
+             1);
+
+    fileclose(region->file);
+    memset(region, 0, sizeof(*region));
+  }
+
+  acquire(&np->lock);
+  freeproc(np);
+  release(&np->lock);
+
+  return -1;
 }
 
 // Pass p's abandoned children to init.
@@ -329,6 +383,8 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  munmap_all(p);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {

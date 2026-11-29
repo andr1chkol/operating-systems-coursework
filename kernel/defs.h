@@ -33,6 +33,10 @@ void            consputc(int);
 // exec.c
 int             kexec(char*, char**);
 
+// sysfile.c
+int             munmap_region(struct proc*, uint64, uint64);
+void            munmap_all(struct proc*);
+
 // file.c
 struct file*    filealloc(void);
 void            fileclose(struct file*);

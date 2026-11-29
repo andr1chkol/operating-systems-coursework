@@ -1,3 +1,4 @@
+#include "../kernel/types.h"
 #ifdef LAB_MMAP
 typedef unsigned long size_t;
 typedef long int off_t;
@@ -30,6 +31,9 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+void* mmap(void* addr, uint64 length, int prot, int flags, int fd, uint64 offset);
+int munmap(void * addr, uint64 length);
+
 #ifdef LAB_NET
 int bind(uint16);
 int unbind(uint16);
